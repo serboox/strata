@@ -300,7 +300,6 @@ __global__ void k_gate_rows(float* sh, const float* gate, int n, int T) {
     if (i >= (int64_t) n * T) return;
     sh[i] *= sigm(gate[i / n]);
 }
-#include "q4_kernels.cuh"
 
 /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
 /// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  Every field null: one session, the rows are its
@@ -333,6 +332,8 @@ __device__ __forceinline__ float kv_load(const uint8_t* row, int i, bool q8) {
     const BlockQ8* b = reinterpret_cast<const BlockQ8*>(row) + i / kQ8Block;
     return __half2float(b->d) * (float) b->q[i % kQ8Block];
 }
+
+#include "q4_kernels.cuh"
 
 /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
 /// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
@@ -1258,6 +1259,7 @@ struct Layer {
     // qwen4exp: the gated residual of the mixer block and of the MoE block (down + inject as one matrix), and the n-gram module
     Mat hc_a_di, hc_a_up, hc_f_di, hc_f_up;
     const float *hc_a_norm = nullptr, *hc_f_norm = nullptr;
+    const float *idx_q = nullptr, *idx_k = nullptr, *idx_qn = nullptr, *idx_kn = nullptr;   // the sparse attention's indexer
     const float *ple_key = nullptr, *ple_value = nullptr, *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
     // GDN
     Mat qkv, zg, ssm_out;
@@ -1317,8 +1319,8 @@ struct Model {
     size_t embd_row = 0;
     // qwen4exp: the final mixer (the output norm), the n-gram table (host: mapped from its shard) and the MTP block's head mixer
     bool q4 = false;
-    Mat hc_out_down, hc_out_up;
-    const float* hc_out_norm = nullptr;
+    Mat hc_out_down, hc_out_up, mtp_hc_down, mtp_hc_up;
+    const float *hc_out_norm = nullptr, *mtp_hc_norm = nullptr;
     const uint8_t* ple_table = nullptr;
     int ple_type = -1;
     size_t ple_row = 0;
@@ -1483,7 +1485,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
-    m.has_mtp = g.n_mtp_layers > 0 && !m.q4;   // (qwen4exp's MTP block is not run yet: the file's block is left unread)
+    m.has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
@@ -1532,6 +1534,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.wo = mat(L(l, "attn_output.weight"));
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
+            if (m.q4 && g.has_indexer()) {
+                y.idx_q = f32(L(l, "indexer.q_proj.weight"));
+                y.idx_k = f32(L(l, "indexer.k_proj.weight"));
+                y.idx_qn = f32(L(l, "indexer.q_norm.weight"));
+                y.idx_kn = f32(L(l, "indexer.k_norm.weight"));
+            }
         }
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
@@ -1581,7 +1589,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
         m.mtp_enorm = f32(L(l, "nextn.enorm.weight"));
         m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));
-        m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
+        if (m.q4) {   // the block's own final mixer takes the place of the shared head norm
+            m.mtp_hc_down = mat(L(l, "nextn.hc_head_down.weight"));
+            m.mtp_hc_up = mat(L(l, "nextn.hc_head_up.weight"));
+            m.mtp_hc_norm = f32(L(l, "nextn.hc_head_norm.weight"));
+        } else {
+            m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
+        }
     }
     if (m.q4) {
         m.hc_out_down = mat("output_hc_down.weight");
@@ -2010,6 +2024,15 @@ struct Engine {
     float *xr = nullptr, *hc_xn = nullptr, *hc_gate = nullptr, *hc_lo_raw = nullptr, *hc_lo = nullptr, *hc_inj = nullptr;
     float *ple_emb = nullptr, *ple_k = nullptr, *ple_q = nullptr, *ple_v = nullptr, *ple_g = nullptr, *ple_gated = nullptr,
           *ple_norm = nullptr, *ple_conv_out = nullptr, *ple_vrows = nullptr, *ple_tmp = nullptr, *ple_pin = nullptr;
+    std::vector<__half*> ik, ipool;       // the current session's indexer caches (per layer)
+    float *ix_k = nullptr, *ix_q = nullptr, *ix_q2 = nullptr, *ix_sc = nullptr;   // the indexer's scratch: keys, queries, scores
+    int32_t* ix_sel = nullptr;            // [T][top] the blocks each row attends to
+    /// Past 2048 cells the model attends to a selection of blocks; up to there the dense attention gives the same result.
+    bool ix_on() const { return m->q4 && ctx > 2048; }
+    float *xrm = nullptr, *mtp_seedq = nullptr;   // the MTP block's own residual [T][hc][N], and its seed rows [T][hc * N]
+    /// Width of a seed row: the main model's hidden state (qwen35moe: the normed hidden, qwen4exp: the residual's streams).
+    size_t sw() const { return (size_t) (m->q4 ? m->g.hc : 1) * (size_t) m->g.n_embd; }
+    const float* hseed() const { return q4 ? xr : hmain; }
     float* ple_hist = nullptr;           // the current session's conv history [(kernel - 1) * dilation][hc * N]
     int32_t ple_prev[3] = {-1, -1, -1};  // the current session's tokens before the next one (oldest first), -1: none
     int ple_hist_rows() const { return (int) ((m->g.ple_conv_kernel - 1) * m->g.ple_ngram); }
@@ -2070,6 +2093,7 @@ struct Engine {
         std::vector<float*> conv, S;
         std::vector<uint8_t*> kc, vc;
         float* hlast = nullptr;
+        std::vector<__half*> ik, ipool;     // qwen4exp: per layer the raw indexer keys [ctx][128] and the pooled ones [ctx / 4][128]
         float* ple_hist = nullptr;          // qwen4exp: the n-gram module's conv history
         int32_t ple_prev[3] = {-1, -1, -1}; // qwen4exp: the tokens before the next one for the n-gram hash (oldest first), -1: none
         int64_t pos = 0;
@@ -2438,7 +2462,14 @@ struct Engine {
             ss.kc.push_back(kv_alloc());
             ss.vc.push_back(kv_alloc());
         }
-        ss.hlast = dalloc((size_t) g.n_embd);
+        if (ix_on()) {   // the indexer's caches go with the K / V ones
+            const size_t id = (size_t) g.idx_key_dim, kp = (size_t) g.idx_block;
+            for (size_t l = 0; l < ss.kc.size(); ++l) {
+                ss.ik.push_back(ss.kc[l] ? dalloc_t<__half>((size_t) ctx * id) : nullptr);
+                ss.ipool.push_back(ss.kc[l] ? dalloc_t<__half>((size_t) ((ctx + kp - 1) / kp) * id) : nullptr);
+            }
+        }
+        ss.hlast = dalloc(sw());
         if (m->q4 && g.has_ple()) ss.ple_hist = dalloc((size_t) ple_hist_rows() * (size_t) (g.hc * g.n_embd));
     }
 
@@ -2456,6 +2487,8 @@ struct Engine {
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
         hlast = ss.hlast;
         ple_hist = ss.ple_hist;
+        ik = ss.ik;
+        ipool = ss.ipool;
         std::memcpy(ple_prev, ss.ple_prev, sizeof ple_prev);
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -2486,7 +2519,7 @@ struct Engine {
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads);
         logits_r = dalloc(T * (g.n_expert + 1));
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
-        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp, g.hc_dim()});
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp, 2 * g.hc_dim()});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
@@ -2526,7 +2559,7 @@ struct Engine {
             int64_t big = 0;
             auto take = [&](const Layer& L) {
                 for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down, &L.hc_a_di,
-                                     &L.hc_a_up, &L.hc_f_di, &L.hc_f_up, &m->hc_out_down, &m->hc_out_up})
+                                     &L.hc_a_up, &L.hc_f_di, &L.hc_f_up, &m->hc_out_down, &m->hc_out_up, &m->mtp_hc_down, &m->mtp_hc_up})
                     big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             };
             for (const Layer& L : m->layers) take(L);
@@ -2630,8 +2663,12 @@ struct Engine {
             }
         }
         if (m->has_mtp) {
-            mtp_cat = dalloc(T * 2 * N);
+            mtp_cat = dalloc(T * 2 * N * (q4 ? (size_t) g.hc : 1));
             hmtp = dalloc(T * N);
+            if (q4) {
+                xrm = dalloc(T * sw());
+                mtp_seedq = dalloc(T * sw());
+            }
             logits_m = dalloc((size_t) g.n_vocab);
             tok_m = dalloc_t<int32_t>(T);
             pos0_m = dalloc_t<int32_t>(1);
@@ -2722,7 +2759,7 @@ struct Engine {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
         }
-        CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+        CK(cudaMemsetAsync(hlast, 0, sw() * 4, st));
         if (ple_hist) CK(cudaMemsetAsync(ple_hist, 0, (size_t) ple_hist_rows() * (size_t) (g.hc * g.n_embd) * 4, st));
         for (int32_t& v : ple_prev) v = -1;
         CK(cudaStreamSynchronize(st));
@@ -3239,6 +3276,14 @@ struct Engine {
         hc_lo_raw = dalloc(T * (LR + HC));
         hc_lo = dalloc(T * LR);
         hc_inj = dalloc(T * HC);
+        if (ix_on()) {
+            const size_t id = (size_t) g.idx_key_dim, ih = (size_t) g.idx_q_heads, top = (size_t) (g.idx_top_k / g.idx_block);
+            ix_k = dalloc(T * id);
+            ix_q = dalloc(T * ih * id);
+            ix_q2 = dalloc(T * ih * id);
+            ix_sc = dalloc(T * (size_t) ((ctx + g.idx_block - 1) / g.idx_block));
+            ix_sel = dalloc_t<int32_t>(T * top);
+        }
         if (!g.has_ple()) return;
         ple_emb = dalloc(T * N);
         ple_k = dalloc(T * W);
@@ -3278,20 +3323,55 @@ struct Engine {
         xq_ready = false;
     }
     /// The final mixer: hmain = the normed hidden of every row, from the residual's streams.
-    void q4_head(int T) {
+    void q4_head(int T) { q4_head_to(T, m->hc_out_down, m->hc_out_up, m->hc_out_norm, hmain); }
+    void q4_head_to(int T, const Mat& down, const Mat& up, const float* norm, float* out) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr;
-        k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, m->hc_out_norm, hc_xn, N, HC, m->eps);
-        mm(m->hc_out_down, hc_xn, hc_lo_raw, T);
+        k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        mm(down, hc_xn, hc_lo_raw, T);
         k_q4_lo<<<grid1((int64_t) LR * T), kThreads, 0, st>>>(hc_lo_raw, LR, hc_lo, nullptr, LR, 0, 1.0f / (float) HC, T);
-        mm(m->hc_out_up, hc_lo, hc_gate, T);
-        k_q4_mix<<<T, kThreads, 0, st>>>(hc_xn, hc_gate, hmain, N, HC);
+        mm(up, hc_lo, hc_gate, T);
+        k_q4_mix<<<T, kThreads, 0, st>>>(hc_xn, hc_gate, out, N, HC);
+    }
+    /// The MTP block of qwen4exp over T rows: every stream of a row reads [enorm(embedding) | hnorm_s(seed stream s)] through
+    /// eh_proj, then one attention + MoE layer on its own residual (xrm), then its own final mixer.  Row t's seed is the
+    /// main model's residual (or the block's own for a chained draft) of the position before.
+    void forward_mtp_q4(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, HC = (int) g.hc;
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
+        k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, x, N, m->eps);
+        k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(seeds, m->mtp_hnorm, hc_xn, N, HC, m->eps);
+        k_q4_cat<<<T * HC, kThreads, 0, st>>>(x, hc_xn, mtp_cat, N, HC);
+        mm(m->eh_proj, mtp_cat, xrm, T * HC);
+        float* main_xr = xr;
+        xr = xrm;
+        layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);
+        q4_head_to(T, m->mtp_hc_down, m->mtp_hc_up, m->mtp_hc_norm, hmtp);
+        xr = main_xr;
+        if (draft) head_draft(hmtp + (size_t) (T - 1) * N);
     }
     /// The conv history takes `keep` more rows of `cur`.
-    void q4_ple_hist(const float* cur, int keep) {
+    void q4_ple_hist(const float* cur, int keep, cudaStream_t cs) {
         const int W = (int) (m->g.hc * m->g.n_embd), rows = ple_hist_rows();
-        k_q4_ple_hist<<<grid1((int64_t) rows * W), kThreads, 0, st>>>(ple_hist, cur, ple_tmp, keep, W, rows);
-        CK(cudaMemcpyAsync(ple_hist, ple_tmp, (size_t) rows * W * 4, cudaMemcpyDeviceToDevice, st));
+        k_q4_ple_hist<<<grid1((int64_t) rows * W), kThreads, 0, cs>>>(ple_hist, cur, ple_tmp, keep, W, rows);
+        CK(cudaMemcpyAsync(ple_hist, ple_tmp, (size_t) rows * W * 4, cudaMemcpyDeviceToDevice, cs));
+    }
+    /// The attention of a full-attention layer over the blocks the indexer picks, for T rows (q, gate and the cache are ready).
+    void q4_sparse(const Layer& L, size_t li, int T, const int32_t* dpos) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim, ID = (int) g.idx_key_dim,
+                  IH = (int) g.idx_q_heads, KP = (int) g.idx_block, TOP = (int) (g.idx_top_k / g.idx_block);
+        const int n_blocks = (ctx + KP - 1) / KP;
+        f32mm(L.idx_k, h, ix_k, N, ID, T);
+        k_q4_ik_store<<<T, ID, 0, st>>>(ix_k, ik[li], dpos, ID);
+        k_q4_pool<<<T / KP + 1, ID, 0, st>>>(ik[li], ipool[li], L.idx_kn, dpos, T, ID, KP, m->eps, m->rope_base, m->n_rot);
+        f32mm(L.idx_q, h, ix_q, N, IH * ID, T);
+        k_q4_iq_prep<<<dim3(IH, T), ID, 0, st>>>(ix_q, L.idx_qn, ix_q2, dpos, ID, m->eps, m->rope_base, m->n_rot);
+        k_q4_iscore<<<dim3((n_blocks + 127) / 128, T), 128, 0, st>>>(ix_q2, ipool[li], ix_sc, dpos, IH, ID, KP, TOP, n_blocks);
+        k_q4_itop<<<T, 1024, 0, st>>>(ix_sc, ix_sel, dpos, KP, TOP, n_blocks);
+        k_q4_sattn<<<dim3(T, HKV), 256, 0, st>>>(q, gate, kc[li], vc[li], ix_sel, dpos, H, HKV, ctx, 1.0f / sqrtf((float) HD), kv_q8,
+                                                 TOP, KP, att);
     }
     /// The n-gram module on the residual of the layer it belongs to (T rows; ple_emb holds their table rows).
     /// `verify`: a verify window - the history is read, not written (commit() writes it for the kept rows).
@@ -3308,7 +3388,7 @@ struct Engine {
         if (verify) CK(cudaMemcpyAsync(ple_vrows, ple_norm, (size_t) T * W * 4, cudaMemcpyDeviceToDevice, st));
         k_q4_ple_conv<<<grid1((int64_t) T * W), kThreads, 0, st>>>(ple_hist, ple_norm, L.ple_conv, ple_conv_out, T, W, kern, dil);
         k_q4_ple_add<<<grid1((int64_t) T * W), kThreads, 0, st>>>(xr, ple_gated, ple_conv_out, (int64_t) T * W);
-        if (!verify) q4_ple_hist(ple_norm, T);
+        if (!verify) q4_ple_hist(ple_norm, T, st);
     }
     /// The table rows of the T tokens `toks` (host), uploaded to ple_emb: each token hashes itself with the tokens before it
     /// (those of this call, then the history) once per n-gram size and head.  A missing predecessor, or one that is the end
@@ -3432,7 +3512,9 @@ struct Engine {
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, kv_q8, rs);
-            if (T > kGemmT) {
+            if (q4 && ix_on()) {
+                q4_sparse(L, li, T, dpos);
+            } else if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -3848,6 +3930,10 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+        if (q4) {
+            forward_mtp_q4(T, p0, seeds, draft, graph_mode);
+            return;
+        }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
@@ -3865,6 +3951,7 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         if (cs == nullptr) cs = st;
         if (conv_out == nullptr) conv_out = hc;
+        if (q4 && ple_hist) q4_ple_hist(ple_vrows, n_keep, cs);
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const Layer& L = m->layers[l];
             if (L.attn) continue;
@@ -4732,7 +4819,7 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
-            CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(hlast, hseed(), sw() * 4, cudaMemcpyDeviceToDevice, st));
             if (q4) q4_ple_commit(toks, 1);
             pos += 1;
             after_rows(1);
@@ -4757,14 +4844,14 @@ struct Engine {
             if (q4) q4_ple_commit(toks + i, T);
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
-                CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(mtp_seed(), hlast, sw() * 4, cudaMemcpyDeviceToDevice, st));
                 if (T > 1)
-                    CK(cudaMemcpyAsync(mtp_seed() + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(mtp_seed() + sw(), hseed(), (size_t) (T - 1) * sw() * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
                 forward_mtp(T, pos, mtp_seed(), false, false);
             }
-            CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(hlast, hseed() + (size_t) (T - 1) * sw(), sw() * 4, cudaMemcpyDeviceToDevice, st));
             pos += T;
             CK(cudaStreamSynchronize(st));
             mtab_now = nullptr;
@@ -5081,7 +5168,7 @@ struct Engine {
     }
     int hybrid_swaps_after_prompt = 2048;
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
-    float* mtp_seed() { return moe_out; }
+    float* mtp_seed() { return q4 ? mtp_seedq : moe_out; }
 
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
@@ -5109,8 +5196,8 @@ struct Engine {
         // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
         float* seeds = mtp_seed();
         if (!fix.empty())
-            CK(cudaMemcpyAsync(seeds, hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
-        CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(seeds, hseed(), fix.size() * sw() * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(seeds + fix.size() * sw(), hlast, sw() * 4, cudaMemcpyDeviceToDevice, st));
         forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
         drafts.assign((size_t) D, 0);
         // STRATA_Q36_CHAIN_DEV=1: the next draft's token goes from the device pick to the device input (no trip to the host between the
@@ -5143,7 +5230,8 @@ struct Engine {
                 CK(cudaMemcpyAsync(tok_m, hpin, 4, cudaMemcpyHostToDevice, st));
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             }
-            CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            if (q4) CK(cudaMemcpyAsync(seeds, xrm + (size_t) last_row * sw(), sw() * 4, cudaMemcpyDeviceToDevice, st));
+            else CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
             if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
             else forward_mtp(1, pos + d, seeds, true, false);
@@ -5164,6 +5252,7 @@ struct Engine {
         hpin[16] = x_tok;
         for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
         hpin[1] = (int32_t) pos;
+        if (q4) q4_ple_fill(hpin + 16, T);
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         join_commit();
@@ -5187,7 +5276,8 @@ struct Engine {
         for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         if (ov.commit) commit_overlapped(a + 1);
         else commit(a + 1);
-        CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(hlast, hseed() + (size_t) a * sw(), sw() * 4, cudaMemcpyDeviceToDevice, st));
+        if (q4) q4_ple_commit(hpin + 16, a + 1);
         pos += a + 1;
         after_rows(a + 1);
         if (ov.stats) {
@@ -6766,16 +6856,11 @@ int strata::qwen35::run(int argc, char** argv) {
         std::vector<std::string> refuse;
         if (batch > 1) refuse.push_back("--batch (several sessions)");
         if (vision) refuse.push_back("--vision");
-        if (mtp_d > 0) refuse.push_back("--mtp (the MTP block of qwen4exp is not run yet)");
         if (ckpt_arg > 0 || !ckpt_dir_arg.empty()) refuse.push_back("--ckpt / --ckpt-dir");
         if (expert_prefetch_arg > 0 || env_on("STRATA_Q36_EXPERT_PREFETCH")) refuse.push_back("--expert-prefetch");
         for (const char* name : {"STRATA_Q36_INTERLEAVE", "STRATA_IGPU_EXPERTS", "STRATA_Q36_STRICT", "STRATA_Q36_LEND", "STRATA_Q36_KV_LAZY"})
             if (env_on(name)) refuse.push_back(name);
-        if (!ctx_given) {
-            ctx = 2048;
-            std::fprintf(stderr, "strata-q36: qwen4exp: the context is 2048 cells (the sparse attention of the model is not written yet)\n");
-        }
-        if (ctx > 2048) refuse.push_back("--max-context above 2048 (past 2048 cells the model attends to a selection of blocks; the selection is not written yet)");
+        if (!ctx_given) ctx = 8192;
         if (!refuse.empty()) {
             for (const std::string& r : refuse) std::fprintf(stderr, "strata-q36: qwen4exp does not support %s yet\n", r.c_str());
             return 2;
