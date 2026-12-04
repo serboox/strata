@@ -1766,7 +1766,13 @@ void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
 // ------------------------------------------------------------------------------------------------ the engine
 float* dalloc(size_t n) {
     float* p = nullptr;
-    CK(cudaMalloc(&p, n * 4));
+    if (cudaMalloc(&p, n * 4) != cudaSuccess) {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::fprintf(stderr, "strata-q36: a buffer of %.1f MiB does not fit: %.1f MiB of %.1f MiB free\n", (double) (n * 4) / (1 << 20),
+                     (double) fr / (1 << 20), (double) tot / (1 << 20));
+        std::exit(1);
+    }
     CK(cudaMemset(p, 0, n * 4));
     return p;
 }
@@ -2519,7 +2525,7 @@ struct Engine {
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads);
         logits_r = dalloc(T * (g.n_expert + 1));
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
-        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp, 2 * g.hc_dim()});
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp, g.hc_dim()});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
@@ -2649,6 +2655,7 @@ struct Engine {
                 CK(cudaMemset(arena, 0, arena_bytes));
             }
             for (const Carve& c : carves) *(char**) c.dst = arena + c.at;
+            if (q4) q4_ple_alias(T);
             std::fprintf(stderr, "strata-q36: scratch buffers %.0f MiB, shared by the GDN mixer, the attention mixer and the MoE block (%.0f MiB apart)\n",
                          (double) arena_bytes / (1 << 20), (double) (used[kGdn] + used[kAttn] + used[kMoe]) / (1 << 20));
         }
@@ -2663,7 +2670,7 @@ struct Engine {
             }
         }
         if (m->has_mtp) {
-            mtp_cat = dalloc(T * 2 * N * (q4 ? (size_t) g.hc : 1));
+            mtp_cat = dalloc(T * 2 * N);
             hmtp = dalloc(T * N);
             if (q4) {
                 xrm = dalloc(T * sw());
@@ -3286,16 +3293,27 @@ struct Engine {
         }
         if (!g.has_ple()) return;
         ple_emb = dalloc(T * N);
-        ple_k = dalloc(T * W);
-        ple_q = dalloc(T * W);
         ple_v = dalloc(T * N);
         ple_g = dalloc(T * HC);
-        ple_gated = dalloc(T * W);
-        ple_norm = dalloc(T * W);
-        ple_conv_out = dalloc(T * W);
         ple_vrows = dalloc((size_t) kVerify * W);
         ple_tmp = dalloc((size_t) ple_hist_rows() * W);
         CK(cudaHostAlloc((void**) &ple_pin, T * N * sizeof(float), cudaHostAllocDefault));
+    }
+    /// The n-gram module runs before the layer's mixer and its norms, so their scratch buffers hold its temporaries (no VRAM of their own):
+    /// the GDN mixer's qkv / hc / z+gdn_y (each T * 8192 floats), the gated-residual norm and gate buffers.
+    void q4_ple_alias(size_t T) {
+        const auto& g = m->g;
+        if (!g.has_ple()) return;
+        const size_t W = (size_t) g.hc_dim();
+        if (g.ssm_conv_channels < (int64_t) W || g.ssm_value_dim * 2 < (int64_t) W || gdn_y != z + T * (size_t) g.ssm_value_dim) {
+            std::fprintf(stderr, "strata-q36: qwen4exp: the scratch buffers do not have the shape the n-gram module needs\n");
+            std::exit(1);
+        }
+        ple_k = qkv;
+        ple_q = hc;
+        ple_conv_out = z;
+        ple_gated = hc_gate;
+        ple_norm = hc_xn;
     }
     /// h = the block's input mixed from the residual's streams; hc_inj = the block's scatter weights (T rows).
     void q4_mix(const Mat& di, const Mat& up, const float* norm, int T) {
@@ -3342,8 +3360,11 @@ struct Engine {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, x, N, m->eps);
         k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(seeds, m->mtp_hnorm, hc_xn, N, HC, m->eps);
-        k_q4_cat<<<T * HC, kThreads, 0, st>>>(x, hc_xn, mtp_cat, N, HC);
-        mm(m->eh_proj, mtp_cat, xrm, T * HC);
+        for (int s = 0; s < HC; ++s) {   // eh_proj one stream at a time: its input rows are T rows of [e | h_s]
+            k_q4_cat<<<T, kThreads, 0, st>>>(x, hc_xn, mtp_cat, N, HC, s);
+            mm(m->eh_proj, mtp_cat, h, T);
+            k_q4_put<<<T, kThreads, 0, st>>>(h, xrm, N, HC, s);
+        }
         float* main_xr = xr;
         xr = xrm;
         layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);

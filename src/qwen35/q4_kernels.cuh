@@ -130,13 +130,19 @@ __global__ void k_q4_ple_hist(const float* hist, const float* cur, float* out, i
     out[idx] = j < rows ? hist[(size_t) j * C + c] : cur[(size_t) (j - rows) * C + c];
 }
 
-/// The MTP block's input rows: row (t, s) = [e[t] | h[t][s]], each of n values (2 n per row).
-__global__ void k_q4_cat(const float* e, const float* h, float* out, int n, int hc) {
-    const size_t r = blockIdx.x, t = r / hc;
+/// The MTP block's input rows of stream `s`: row t = [e[t] | h[t][s]], each of n values (2 n per row).
+__global__ void k_q4_cat(const float* e, const float* h, float* out, int n, int hc, int s) {
+    const size_t t = blockIdx.x;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        out[r * 2 * n + i] = e[t * n + i];
-        out[r * 2 * n + n + i] = h[r * n + i];
+        out[t * 2 * n + i] = e[t * n + i];
+        out[t * 2 * n + n + i] = h[(t * hc + s) * n + i];
     }
+}
+
+/// xr[t][s] = y[t]: one stream's rows written into the residual.
+__global__ void k_q4_put(const float* y, float* xr, int n, int hc, int s) {
+    const size_t t = blockIdx.x;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xr[(t * hc + s) * n + i] = y[t * n + i];
 }
 
 // ------------------------------------------------------------------------------------------------ sparse attention
