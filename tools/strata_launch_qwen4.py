@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,10 +23,20 @@ def engine_args(context: int, chunk: int, drafts: int) -> list:
             "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(drafts), "--pool-workers", "3"]
 
 
+def strip_training_tags(template: Path) -> None:
+    """The model's chat template marks the assistant text with `{% generation %}` blocks, a Hugging Face training tag that jinja2 does not know."""
+    text = template.read_text(encoding="utf-8")
+    cleaned = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", text)
+    if cleaned != text:
+        template.write_text(cleaned, encoding="utf-8")
+
+
 def ensure_tokenizer_pack() -> None:
-    if (MODEL_DIR / "pack" / "tokenizer" / "vocab.json").exists():
-        return
-    subprocess.run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(MODEL_FILE), "--out", str(MODEL_DIR / "pack")], check=True)
+    tokenizer_dir = MODEL_DIR / "pack" / "tokenizer"
+    if not (tokenizer_dir / "vocab.json").exists():
+        subprocess.run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(MODEL_FILE), "--out", str(MODEL_DIR / "pack")], check=True)
+    if (tokenizer_dir / "chat_template.jinja").exists():
+        strip_training_tags(tokenizer_dir / "chat_template.jinja")
 
 
 def build_config(args) -> dict:
@@ -43,7 +54,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=DEFAULT_CONTEXT)
-    parser.add_argument("--chunk", type=int, default=512)
+    parser.add_argument("--chunk", type=int, default=256, help="prompt chunk: the card has 4 GiB, a bigger chunk leaves no room for the buffers")
     parser.add_argument("--mtp", type=int, default=2, help="MTP drafts per step (0: none)")
     parser.add_argument("--sampling", choices=["card", "greedy"], default="card")
     parser.add_argument("--max-temp", type=float, default=DEFAULT_MAX_TEMP_C, help="pause the engine at this CPU or GPU temperature in C (0: no limit)")
