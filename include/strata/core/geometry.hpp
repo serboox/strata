@@ -59,6 +59,21 @@ struct ModelGeometry {
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
 
+    // n-gram hash embeddings (qwen4exp, Qwen4-35B-A3B): one layer reads rows of a table that lives in the file; ple_layer < 0: none
+    static constexpr int kPleMaxHeads = 16;
+    static constexpr int kPleMaxGram = 4;
+    int64_t ple_layer = -1;         ///< ple.layers[0]: the layer whose input the module changes (a linear-attention layer)
+    int64_t ple_ngram = 0;          ///< ple.ngram_size
+    int64_t ple_heads_per_ngram = 0;///< ple.heads_per_ngram
+    int64_t ple_conv_kernel = 0;    ///< ple.conv_kernel
+    int64_t ple_head_dim = 0;       ///< embedding_length_per_layer_input: values per table row
+    int64_t ple_eos = 0;            ///< ple.eos_token_id: a window that meets it forgets everything before it
+    uint64_t ple_mult[kPleMaxGram] = {};          ///< ple.layer_multipliers
+    uint64_t ple_offset[kPleMaxHeads] = {};       ///< ple.head_offsets: first table row of each head
+    uint64_t ple_vocab[kPleMaxHeads] = {};        ///< ple.head_vocab_sizes: rows of each head
+    constexpr int64_t ple_heads() const { return (ple_ngram - 1) * ple_heads_per_ngram; }
+    constexpr bool has_ple() const { return ple_layer >= 0; }
+
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
     constexpr int64_t hc_dim() const { return hc * n_embd; }

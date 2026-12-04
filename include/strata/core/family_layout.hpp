@@ -65,10 +65,30 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
+        num("attention.indexer.top_k", g.idx_top_k);
+        num("rope.dimension_count", g.n_rot);
+        num("ple.ngram_size", g.ple_ngram);
+        num("ple.heads_per_ngram", g.ple_heads_per_ngram);
+        num("ple.conv_kernel", g.ple_conv_kernel);
+        num("ple.eos_token_id", g.ple_eos);
+        num("embedding_length_per_layer_input", g.ple_head_dim);
+        if (const strata::MetaValue* v = meta.get(p + "ple.layers"))
+            if (v->type == strata::MetaType::ARRAY && v->items.size() == 1) g.ple_layer = (int64_t) v->items[0].u;
+        auto array = [&](const char* key, uint64_t* dst, int cap) {
+            if (const strata::MetaValue* v = meta.get(p + key))
+                for (size_t i = 0; i < v->items.size() && i < (size_t) cap; ++i) dst[i] = v->items[i].u;
+        };
+        array("ple.layer_multipliers", g.ple_mult, ModelGeometry::kPleMaxGram);
+        array("ple.head_offsets", g.ple_offset, ModelGeometry::kPleMaxHeads);
+        array("ple.head_vocab_sizes", g.ple_vocab, ModelGeometry::kPleMaxHeads);
+        if (const strata::MetaValue* v = meta.get(p + "attention.compress_ratios"))
+            for (const strata::MetaValue& r : v->items)
+                if (r.u != 0) g.idx_block = (int64_t) r.u;
     }
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
@@ -90,6 +110,18 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    if (family == strata::ModelFamily::Qwen4Exp) {
+        if (g.hc <= 1 || g.hc_lr <= 0) return bad("hyper_connection.count / low_rank out of range");
+        if (g.has_ple()) {
+            if (g.ple_layer >= g.n_layers || g.ple_ngram < 2 || g.ple_ngram > ModelGeometry::kPleMaxGram || g.ple_heads_per_ngram <= 0 ||
+                g.ple_heads() > ModelGeometry::kPleMaxHeads || g.ple_conv_kernel <= 0 || g.ple_head_dim <= 0 ||
+                g.ple_heads() * g.ple_head_dim != g.n_embd)
+                return bad("the n-gram embedding keys are out of range (the rows of one token must add up to embedding_length)");
+            if (is_qsa_layer(g, g.ple_layer)) return bad("the n-gram layer must be a linear-attention layer");
+            for (int64_t h = 0; h < g.ple_heads(); ++h)
+                if (g.ple_vocab[h] == 0) return bad("an n-gram head has no rows");
+        }
+    }
     return true;
 }
 
@@ -166,15 +198,13 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     add("ffn_up_exps.weight", {N, FF, NE});
     add("ffn_down_exps.weight", {FF, N, NE});
     if (g.has_hyper_connections()) {
-        // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
+        // gated residual: down and inject are one matrix of hc_lr + hc rows, the file's orientation [hc_dim, rows]
         const int64_t H = g.hc_dim();
-        add("hc_attn_down.weight", {H, g.hc_lr});
+        add("hc_attn_down_inject.weight", {H, g.hc_lr + g.hc});
         add("hc_attn_up.weight", {g.hc_lr, H});
-        add("hc_attn_inject.weight", {H, g.hc});
         add("hc_attn_norm.weight", {H});
-        add("hc_ffn_down.weight", {H, g.hc_lr});
+        add("hc_ffn_down_inject.weight", {H, g.hc_lr + g.hc});
         add("hc_ffn_up.weight", {g.hc_lr, H});
-        add("hc_ffn_inject.weight", {H, g.hc});
         add("hc_ffn_norm.weight", {H});
     } else {
         // plain pre-norm residual (qwen35moe): x += mixer(rms(x)); x += moe(rms(x))
@@ -182,12 +212,17 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("post_attention_norm.weight", {N});
     }
     if (kind == LayerKind::Gdn) {
-        add("attn_qkv.weight", {N, g.ssm_conv_channels});
-        add("attn_gate.weight", {N, g.ssm_value_dim});
+        if (g.family == strata::ModelFamily::Qwen4Exp) {
+            add("attn_qkv_gate.weight", {N, g.ssm_conv_channels + g.ssm_value_dim});   // qkv rows, then the output gate's rows
+            add("ssm_beta_alpha.weight", {N, 2 * g.ssm_v_heads});                      // beta rows, then alpha rows
+        } else {
+            add("attn_qkv.weight", {N, g.ssm_conv_channels});
+            add("attn_gate.weight", {N, g.ssm_value_dim});
+            add("ssm_alpha.weight", {N, g.ssm_v_heads});
+            add("ssm_beta.weight", {N, g.ssm_v_heads});
+        }
         add("ssm_out.weight", {g.ssm_value_dim, N});
         add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
-        add("ssm_alpha.weight", {N, g.ssm_v_heads});
-        add("ssm_beta.weight", {N, g.ssm_v_heads});
         add("ssm_a", {g.ssm_v_heads});
         add("ssm_dt.bias", {g.ssm_v_heads});
         add("ssm_norm.weight", {g.ssm_state_size});
@@ -199,7 +234,7 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && kind == LayerKind::Attention) {
+        if (g.has_indexer() && (kind == LayerKind::Attention || g.family == strata::ModelFamily::Qwen4Exp)) {
             // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
@@ -211,8 +246,25 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        if (g.family == strata::ModelFamily::Qwen4Exp) {
+            const int64_t H = g.hc_dim();
+            add("nextn.hnorm.weight", {H});
+            add("nextn.hc_head_down.weight", {H, g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, H});
+            add("nextn.hc_head_norm.weight", {H});
+        } else {
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
+    }
+    if (g.has_ple() && layer == g.ple_layer) {
+        const int64_t H = g.hc_dim();
+        add("ple_key.weight", {N, H});
+        add("ple_value.weight", {N, N});
+        add("ple_norm_key.weight", {H});
+        add("ple_norm_query.weight", {H});
+        add("ple_norm_conv.weight", {H});
+        add("ple_conv1d.weight", {g.ple_conv_kernel, H});
     }
     return t;
 }
@@ -224,7 +276,7 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
     t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
     t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
     if (g.has_hyper_connections()) {
-        t.push_back({"output_hc_down.weight", {g.hc_dim(), g.hc_lr}});
+        t.push_back({"output_hc_down.weight", {g.hc_dim(), g.hc_lr}});   // (the MLP head of the final mixer)
         t.push_back({"output_hc_up.weight", {g.hc_lr, g.hc_dim()}});
         t.push_back({"output_hc_norm.weight", {g.hc_dim()}});
     } else {

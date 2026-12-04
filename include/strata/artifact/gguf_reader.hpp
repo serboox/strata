@@ -824,18 +824,57 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
-/// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
-/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
-/// carry every key its geometry is read from (core::geometry_from_gguf).
+/// Qwen4-35B-A3B's guard (qwen4exp with 40 trunk layers): every key the geometry is read from must be present, the
+/// layer pattern keys agree, and a file with n-gram embeddings carries all the keys of the hash.
+inline std::string check_architecture_qwen4exp(const GgufFile& g) {
+    static const char* const keys[] = {
+        "qwen4exp.block_count", "qwen4exp.embedding_length", "qwen4exp.attention.head_count",
+        "qwen4exp.attention.head_count_kv", "qwen4exp.attention.key_length", "qwen4exp.attention.value_length",
+        "qwen4exp.expert_count", "qwen4exp.expert_used_count", "qwen4exp.expert_feed_forward_length",
+        "qwen4exp.expert_shared_feed_forward_length", "qwen4exp.ssm.conv_kernel", "qwen4exp.ssm.state_size",
+        "qwen4exp.ssm.group_count", "qwen4exp.ssm.time_step_rank", "qwen4exp.ssm.inner_size",
+        "qwen4exp.full_attention_interval", "qwen4exp.hyper_connection.count", "qwen4exp.hyper_connection.low_rank",
+        "qwen4exp.attention.indexer.head_count", "qwen4exp.attention.indexer.key_length", "qwen4exp.attention.indexer.top_k",
+    };
+    for (const char* k : keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    const MetaValue* nl = g.get("qwen4exp.block_count");
+    if (const MetaValue* mtp = g.get("qwen4exp.nextn_predict_layers"))
+        if (mtp->u >= nl->u) return "qwen4exp.nextn_predict_layers is not smaller than qwen4exp.block_count";
+    if (g.get("qwen4exp.full_attention_interval")->u < 2)
+        return "qwen4exp.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+    if (const MetaValue* layers = g.get("qwen4exp.ple.layers")) {
+        if (layers->type != MetaType::ARRAY || layers->count != 1 || layers->items.size() != 1)
+            return "qwen4exp.ple.layers must list exactly one layer (this engine has one n-gram module)";
+        static const char* const ple_keys[] = {"qwen4exp.ple.ngram_size", "qwen4exp.ple.heads_per_ngram", "qwen4exp.ple.conv_kernel",
+                                               "qwen4exp.ple.eos_token_id", "qwen4exp.embedding_length_per_layer_input"};
+        for (const char* k : ple_keys) {
+            const MetaValue* v = g.get(k);
+            if (!v) return std::string("missing ") + k;
+            if (!v->is_num()) return std::string(k) + " is not a number";
+        }
+        for (const char* k : {"qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes"}) {
+            const MetaValue* v = g.get(k);
+            if (!v) return std::string("missing ") + k;
+            if (v->type != MetaType::ARRAY || v->items.size() != v->count) return std::string(k) + " is not a list";
+        }
+    }
+    return {};
+}
+
+/// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.6-35B-A3B
+/// (qwen35moe) and Qwen4-35B-A3B (qwen4exp) must carry every key their geometry is read from
+/// (core::geometry_from_gguf).
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
-    core::ModelGeometry g;   // anything else is refused by name by read_geometry
-    std::string err = read_geometry(f, g);
-    if (err.empty()) err = geometry_unsupported(g);
-    return err;
+    if (family == ModelFamily::Qwen4Exp) return check_architecture_qwen4exp(f);
+    return "architecture is '" + arch->s + "', this engine runs qwen35moe and qwen4exp";
 }
 
 /// The engine's guard: `check_architecture`, then a family this engine has a path for.  A recognised family

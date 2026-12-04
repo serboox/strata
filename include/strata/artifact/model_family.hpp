@@ -40,7 +40,7 @@ inline const char* model_family_arch(ModelFamily f) {
 inline const char* model_family_title(ModelFamily f) {
     switch (f) {
     case ModelFamily::Qwen4Exp:
-        return "Qwen3.8-Flash-Next";
+        return "Qwen4-35B-A3B";
     case ModelFamily::Qwen35Moe:
         return "Qwen3.6-35B-A3B";
     default:
