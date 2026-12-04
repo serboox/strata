@@ -2034,7 +2034,7 @@ struct Engine {
     float *ix_k = nullptr, *ix_q = nullptr, *ix_q2 = nullptr, *ix_sc = nullptr;   // the indexer's scratch: keys, queries, scores
     int32_t* ix_sel = nullptr;            // [T][top] the blocks each row attends to
     /// Past 2048 cells the model attends to a selection of blocks; up to there the dense attention gives the same result.
-    bool ix_on() const { return m->q4 && ctx > 2048; }
+    bool ix_on() const { return m->q4 && ctx > 2048 && std::getenv("STRATA_Q4_DENSE_ATTN") == nullptr; }   // (the env var: dense attention at any length, to check the selection)
     float *xrm = nullptr, *mtp_seedq = nullptr;   // the MTP block's own residual [T][hc][N], and its seed rows [T][hc * N]
     /// Width of a seed row: the main model's hidden state (qwen35moe: the normed hidden, qwen4exp: the residual's streams).
     size_t sw() const { return (size_t) (m->q4 ? m->g.hc : 1) * (size_t) m->g.n_embd; }
