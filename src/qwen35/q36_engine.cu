@@ -2033,6 +2033,11 @@ struct Engine {
     std::vector<__half*> ik, ipool;       // the current session's indexer caches (per layer)
     float *ix_k = nullptr, *ix_q = nullptr, *ix_q2 = nullptr, *ix_sc = nullptr;   // the indexer's scratch: keys, queries, scores
     int32_t* ix_sel = nullptr;            // [T][top] the blocks each row attends to
+    /// Blocks each row attends to (the model's: indexer.top_k / block); STRATA_Q4_TOP=N is a debug override (N above the number of blocks: all)
+    int ix_top() const {
+        const char* v = std::getenv("STRATA_Q4_TOP");
+        return v != nullptr ? std::max(1, std::atoi(v)) : (int) (m->g.idx_top_k / m->g.idx_block);
+    }
     /// Past 2048 cells the model attends to a selection of blocks; up to there the dense attention gives the same result.
     bool ix_on() const { return m->q4 && ctx > 2048 && std::getenv("STRATA_Q4_DENSE_ATTN") == nullptr; }   // (the env var: dense attention at any length, to check the selection)
     float *xrm = nullptr, *mtp_seedq = nullptr;   // the MTP block's own residual [T][hc][N], and its seed rows [T][hc * N]
@@ -3284,7 +3289,7 @@ struct Engine {
         hc_lo = dalloc(T * LR);
         hc_inj = dalloc(T * HC);
         if (ix_on()) {
-            const size_t id = (size_t) g.idx_key_dim, ih = (size_t) g.idx_q_heads, top = (size_t) (g.idx_top_k / g.idx_block);
+            const size_t id = (size_t) g.idx_key_dim, ih = (size_t) g.idx_q_heads, top = (size_t) ix_top();
             ix_k = dalloc(T * id);
             ix_q = dalloc(T * ih * id);
             ix_q2 = dalloc(T * ih * id);
@@ -3382,7 +3387,7 @@ struct Engine {
     void q4_sparse(const Layer& L, size_t li, int T, const int32_t* dpos) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim, ID = (int) g.idx_key_dim,
-                  IH = (int) g.idx_q_heads, KP = (int) g.idx_block, TOP = (int) (g.idx_top_k / g.idx_block);
+                  IH = (int) g.idx_q_heads, KP = (int) g.idx_block, TOP = ix_top();
         const int n_blocks = (ctx + KP - 1) / KP;
         f32mm(L.idx_k, h, ix_k, N, ID, T);
         k_q4_ik_store<<<T, ID, 0, st>>>(ix_k, ik[li], dpos, ID);
