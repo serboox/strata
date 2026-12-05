@@ -10,13 +10,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from serve.cpucap import MAX_MHZ, MIN_MHZ  # noqa: E402
-from strata_launch import DEFAULT_CPU_MAX_MHZ, RESIDENT_EXPERTS_RESERVE_MIB  # noqa: E402
+from strata_launch import DEFAULT_CPU_MAX_MHZ, RESIDENT_EXPERTS_RESERVE_MIB, iq_kernel_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "qwen4-35b-a3b"
 MODEL_FILE = MODEL_DIR / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"   # the second shard (the n-gram table) is found beside it
-# tools/requant_dense.py --to q4_K --groups all; its second shard is a hard link of the original's
+# tools/requant_dense.py --to q4_K --groups all; the second shard of both files is a hard link of the original's (the table is the same)
 DENSE_Q4K_FILE = MODEL_DIR / "Qwen4-35B-A3B-d4-00001-of-00002.gguf"
+IQ4_XS_DENSE_Q4K_FILE = MODEL_DIR / "Qwen4-35B-A3B-UD-IQ4_XS-d4-00001-of-00002.gguf"   # Unsloth's UD-IQ4_XS file, dense Q4_K
 MODEL_NAME = "qwen4-35b-a3b"
 ARCH = "qwen4exp"
 DEFAULT_MAX_TEMP_C = 70.0
@@ -31,9 +32,13 @@ GREEDY_SAMPLING = {"temperature": 0, "presence_penalty": 0, "frequency_penalty":
 
 
 def default_model_file() -> Path:
-    """The file served when --model is not given: the dense Q4_K variant when it exists, else the original, whose Q8_0 dense tensors
-    leave no VRAM for resident experts on a 4 GiB card."""
-    return DENSE_Q4K_FILE if DENSE_Q4K_FILE.exists() else MODEL_FILE
+    """The file served when --model is not given: the UD-IQ4_XS file with dense Q4_K (measured 18-23% faster than the UD-Q4_K_XL file
+    with dense Q4_K at the same quality within the noise of the test), else that one, else the original, whose Q8_0 dense tensors leave
+    no VRAM for resident experts on a 4 GiB card."""
+    for candidate in (IQ4_XS_DENSE_Q4K_FILE, DENSE_Q4K_FILE):
+        if candidate.exists():
+            return candidate
+    return MODEL_FILE
 
 
 def engine_args(args) -> list:
@@ -71,13 +76,16 @@ def build_config(args) -> dict:
         thermal["cpu_max_mhz"] = args.cpu_max_mhz
     if thermal:
         config["thermal"] = thermal
+    kernel_env = iq_kernel_env("auto", args.model)   # the AVX-512 i-quant kernels, for files whose experts are IQ3_S or IQ4_XS
+    if kernel_env:
+        config["env"] = dict(kernel_env)
     return config
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, help="first shard of the GGUF to serve (default: the dense Q4_K variant made with tools/requant_dense.py "
-                                                   "when it exists, else the original file)")
+    parser.add_argument("--model", type=Path, help="first shard of the GGUF to serve, inside the model folder (default: the UD-IQ4_XS file with dense Q4_K "
+                                                   "made with tools/requant_dense.py when it exists, else the UD-Q4_K_XL file with dense Q4_K, else the original)")
     parser.add_argument("--vram-reserve", type=int, default=RESIDENT_EXPERTS_RESERVE_MIB, metavar="MIB",
                         help="VRAM the expert placement leaves free (default: %(default)s); the engine's own 768 MiB leaves resident experts no room on a 4 GiB card")
     parser.add_argument("--port", type=int, default=8080)

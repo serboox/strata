@@ -35,6 +35,9 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
+constexpr int kIq4XsType = 23;   // ggml type id of IQ4_XS
+constexpr int kMaxVnniTokens = 16;   // the gate/up output pointer arrays below hold this many tokens
+
 // The dot products stream expert weights from memory, and a core's own hardware prefetcher restarts at every 4 KB page:
 // asking for the rows a few steps ahead keeps the memory pipe full (about 15% more bandwidth with four threads).
 constexpr int kPrefetchRows = 3;
@@ -337,7 +340,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
         return;
     }
-    if (f.gu_odd4) {   // repacked gate/up: the 4-bit kernel for gate and up rows, then SwiGLU as the IQ3_S kernel does
+    // repacked gate/up (odd codes) or IQ4_XS gate/up as stored: the 4-bit kernel for gate and up rows, then SwiGLU as the IQ3_S kernel does
+    const bool iq4xs_gu = f.gu_type == kIq4XsType && f.tail_off == 0 && nt <= kMaxVnniTokens && iq4xs_vnni_enabled();
+    if (f.gu_odd4 || iq4xs_gu) {
         thread_local std::vector<float> gate_rows, up_rows;
         const size_t per_token = (size_t) f.n_ff;
         gate_rows.assign((size_t) nt * per_token, 0.f);
@@ -348,8 +353,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gate_out[t] = gate_rows.data() + (size_t) t * per_token;
             up_out[t] = up_rows.data() + (size_t) t * per_token;
         }
-        iq4xs_vnni_rows_odd(blob, f.gu_row, (int) f.n_embd, act, nt, gate_out, r0, r1);
-        iq4xs_vnni_rows_odd(blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, up_out, r0, r1);
+        const auto rows = f.gu_odd4 ? iq4xs_vnni_rows_odd : iq4xs_vnni_rows;
+        rows(blob, f.gu_row, (int) f.n_embd, act, nt, gate_out, r0, r1);
+        rows(blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, up_out, r0, r1);
         const bool strict = strict_swiglu_on();
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
@@ -495,7 +501,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     static const bool kq512_down = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     if (kq512_down && f.tail_off == 0 && kq512_down_supported(f.d_type, n)) {
-        kq512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        kq512_down_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;

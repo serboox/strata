@@ -56,8 +56,8 @@ __global__ void set_bounds_kernel(int32_t* d, int32_t rows) {
     d[1] = rows;
 }
 
-bool is_k_quant(int t) {
-    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_1;
+bool in_kq_library(int t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_IQ4_XS;
 }
 
 // ggml_cuda_mul_mat_q's tile choice: the width J (8..128) that needs the fewest tiles for ncols_opt columns, among the
@@ -89,7 +89,7 @@ bool built() { return true; }
 
 bool supported(int t) {
     if (t == GGML_TYPE_Q8_0) return true;   // the draft layer's dense matrices
-    return is_k_quant(t) && kq::available();
+    return in_kq_library(t) && kq::available();
 }
 
 bool fits(int t, int64_t w_rows) {
@@ -153,7 +153,7 @@ void Context::run(const Product& p, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (t == GGML_TYPE_Q8_0) {
         mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, a, s);
-    } else if (is_k_quant(t)) {
+    } else if (in_kq_library(t)) {
         const int e = kq::run((int) t, &a, s);
         if (e != 0) {
             std::fprintf(stderr, "prefill mmq: the K-quant library failed on type %d (error %d)\n", (int) t, e);

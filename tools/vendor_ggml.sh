@@ -28,7 +28,7 @@ for f in "$SRC"/ggml/src/ggml-cuda/*.cuh "$SRC"/ggml/src/ggml-cuda/quantize.cu; 
   cp "$f" "$DST/ggml/src/ggml-cuda/"
 done
 cp -r "$SRC/ggml/src/ggml-cuda/vendors" "$DST/ggml/src/ggml-cuda/"
-for t in q8_0 q4_k q5_k q5_1 q6_k; do
+for t in q8_0 q4_k q5_k q5_1 q6_k iq4_xs; do
   cp "$SRC/ggml/src/ggml-cuda/template-instances/mmq-instance-$t.cu" "$DST/ggml/src/ggml-cuda/template-instances/"
 done
 if [ "$WITH_VULKAN" = 1 ]; then

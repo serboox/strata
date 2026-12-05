@@ -307,7 +307,9 @@ inline void with_tokens(int nt, Fn&& fn) {
 
 // ggml type ids: Q2_K is 10, Q4_K is 12, Q5_K is 13
 bool kq512_gu_supported(int ggml_type, int n) noexcept { return ggml_type == 12 && n > 0 && n % kBlock == 0 && n / kBlock <= kMaxBlocks; }
-bool kq512_down_supported(int ggml_type, int n) noexcept { return ggml_type == 13 && n > 0 && n % kBlock == 0 && n / kBlock <= kMaxBlocks; }
+bool kq512_down_supported(int ggml_type, int n) noexcept {
+    return (ggml_type == 12 || ggml_type == 13) && n > 0 && n % kBlock == 0 && n / kBlock <= kMaxBlocks;
+}
 bool kq512_rows_supported(int ggml_type, int n) noexcept {
     return (ggml_type == 10 || ggml_type == 12 || ggml_type == 13) && n > 0 && n % kBlock == 0 && n / kBlock <= kMaxBlocks;
 }
@@ -321,9 +323,9 @@ void kq512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, con
     }
 }
 
-void kq512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+void kq512_down_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                      int r0, int r1) {
-    kq512_rows(13, w, row_bytes, n, act, nt, out, r0, r1);
+    kq512_rows(ggml_type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,

@@ -165,7 +165,8 @@ target_link_libraries(strata_mmq PUBLIC ggml-base CUDA::cudart CUDA::cuda_driver
 
 add_library(strata_kq SHARED src/prefill/mmq_kq_lib.cu src/prefill/ggml_cuda_host.cu
   ${_ggml_cuda}/template-instances/mmq-instance-q4_k.cu ${_ggml_cuda}/template-instances/mmq-instance-q5_k.cu
-  ${_ggml_cuda}/template-instances/mmq-instance-q5_1.cu ${_ggml_cuda}/template-instances/mmq-instance-q6_k.cu)
+  ${_ggml_cuda}/template-instances/mmq-instance-q5_1.cu ${_ggml_cuda}/template-instances/mmq-instance-q6_k.cu
+  ${_ggml_cuda}/template-instances/mmq-instance-iq4_xs.cu)
 target_include_directories(strata_kq PRIVATE ${_ggml_include} ${STRATA_GGML_DIR}/ggml/src ${_ggml_cuda} ${_strata_include})
 target_compile_options(strata_kq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
 set_target_properties(strata_kq PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON

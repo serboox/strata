@@ -124,18 +124,18 @@ int check_rows(int type, int rows, int n, int nt, size_t pad, size_t offset) {
     return bad;
 }
 
-int check_down(int rows, int n, int nt) {
-    const size_t row = (size_t) n / 256 * sizeof(block_q5_K);
+int check_down(int rows, int n, int nt, int type) {
+    const size_t row = (size_t) n / 256 * block_bytes_of(type);
     std::vector<uint8_t> blob(rows * row);
-    fill_weights(blob.data(), blob.size(), sizeof(block_q5_K));
+    fill_weights(blob.data(), blob.size(), block_bytes_of(type));
     std::vector<std::vector<block_q8_K>> act(nt);
     std::vector<const void*> ap(nt);
     for (int t = 0; t < nt; ++t) { act[t] = make_activation(n); ap[t] = act[t].data(); }
     std::vector<std::vector<float>> got(nt, std::vector<float>(rows));
     std::vector<float*> gp(nt);
     for (int t = 0; t < nt; ++t) gp[t] = got[t].data();
-    kq512_down_rows(blob.data(), row, n, ap.data(), nt, gp.data(), 0, rows);
-    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_Q5_K)->vec_dot;
+    kq512_down_rows(type, blob.data(), row, n, ap.data(), nt, gp.data(), 0, rows);
+    const auto dot = ggml_get_type_traits_cpu(ggml_type_of(type))->vec_dot;
     int bad = 0;
     for (int r = 0; r < rows; ++r)
         for (int t = 0; t < nt; ++t) {
@@ -177,7 +177,7 @@ void* run(void* arg) {
                         out[t][r % 4096] = s;
                     }
             } else if (j->down) {
-                kq512_down_rows(j->w, j->row, j->n, j->act, j->nt, op, (int) (r0 % 4096), (int) (r0 % 4096 + (r1 - r0)));
+                kq512_down_rows(13, j->w, j->row, j->n, j->act, j->nt, op, (int) (r0 % 4096), (int) (r0 % 4096 + (r1 - r0)));
             } else {
                 kq512_gu_rows(j->w, j->row, up_off, j->n, j->act, j->nt, op, (int) (r0 % 4096), (int) (r0 % 4096 + (r1 - r0)));
             }
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
     int bad = 0, cases = 0;
     for (int trial = 0; trial < 40; ++trial)
         for (int nt : {1, 2, 3, 5, 8}) {
-            bad += check_gu(48, 2048, nt) + check_down(96, 512, nt);
+            bad += check_gu(48, 2048, nt) + check_down(96, 512, nt, 13) + check_down(96, 512, nt, 12);
             ++cases;
         }
     for (int type : {10, 12, 13})
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
                 }
     bad += (int) kq512_rows_supported(12, 0) + (int) kq512_rows_supported(12, -256) + (int) kq512_rows_supported(12, 17 * 256) +
            (int) kq512_rows_supported(12, 300) + (int) kq512_rows_supported(11, 256) + (int) kq512_rows_supported(14, 256) + (int) kq512_gu_supported(12, -256) +
-           (int) kq512_down_supported(13, 0) + !kq512_rows_supported(13, 4096);
+           (int) kq512_down_supported(13, 0) + !kq512_rows_supported(13, 4096) + !kq512_down_supported(12, 512) + (int) kq512_down_supported(14, 512) + (int) kq512_down_supported(12, 0);
     ++cases;
     std::printf("bit-exact comparison against ggml-cpu: %d cases, %d mismatching values\n", cases, bad);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
