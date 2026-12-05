@@ -3327,8 +3327,14 @@ struct Engine {
     /// h = the block's input mixed from the residual's streams; hc_inj = the block's scatter weights (T rows).
     void q4_mix(const Mat& di, const Mat& up, const float* norm, int T) {
         const auto& g = m->g;
-        const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr;
+        const int N = (int) g.n_embd, HC = (int) g.hc;
         k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        q4_mix_after_norm(di, up, T);
+    }
+    /// q4_mix from the point where hc_xn (the normed streams) is ready.
+    void q4_mix_after_norm(const Mat& di, const Mat& up, int T) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr;
         mm(di, hc_xn, hc_lo_raw, T);
         k_q4_lo<<<grid1((int64_t) (LR + HC) * T), kThreads, 0, st>>>(hc_lo_raw, LR + HC, hc_lo, hc_inj, LR, HC, 1.0f / (float) HC, T);
         mm(up, hc_lo, hc_gate, T);
@@ -3338,8 +3344,8 @@ struct Engine {
     /// The mixer's output (y) goes back into the streams; then the MoE block's input is mixed.
     void q4_after_mixer(const Layer& L, int T) {
         const int N = (int) m->g.n_embd, HC = (int) m->g.hc;
-        k_q4_combine<<<T, kThreads, 0, st>>>(xr, y, hc_inj, N, HC);
-        q4_mix(L.hc_f_di, L.hc_f_up, L.hc_f_norm, T);
+        k_q4_combine_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, y, hc_inj, L.hc_f_norm, hc_xn, N, HC, m->eps);
+        q4_mix_after_norm(L.hc_f_di, L.hc_f_up, T);
         xq_post = false;
     }
     /// The MoE block's output (the picked experts and the gated shared expert) goes back into the streams.

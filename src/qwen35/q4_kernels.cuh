@@ -59,6 +59,25 @@ __global__ void k_q4_combine(float* xr, const float* y, const float* inj, int n,
     }
 }
 
+/// k_q4_combine followed by k_q4_norm of the same rows: one block per (stream, token), the sums run in the same order as in the two kernels.
+__global__ void k_q4_combine_norm(float* xr, const float* y, const float* inj, const float* gamma, float* out, int n, int hc, float eps) {
+    __shared__ float sh[kThreads];
+    const size_t t = blockIdx.y;
+    const int stream = blockIdx.x;
+    const size_t row = t * hc + stream;
+    const float w = 2.0f / (1.0f + expf(-inj[t * hc + stream]));
+    float* xrow = xr + row * n;
+    const float* g = gamma + (size_t) stream * n;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        xrow[i] += y[t * n + i] * w;
+        s += xrow[i] * xrow[i];
+    }
+    s = block_sum(s, sh);
+    const float r = rsqrtf(s / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[row * n + i] = xrow[i] * r * g[i];
+}
+
 /// The MoE block's output of one token (k_moe_out without the residual add): out = sum_k w_k part_k + sigmoid(sgate) * shared.
 __global__ void k_q4_moe_sum(float* out, const float* parts, const int32_t* prow, const float* wts, int K_, const float* shared,
                              const float* sgate, int sg_stride, int n) {
