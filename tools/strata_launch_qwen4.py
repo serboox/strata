@@ -20,7 +20,7 @@ GREEDY_SAMPLING = {"temperature": 0, "presence_penalty": 0, "frequency_penalty":
 
 def engine_args(context: int, chunk: int, drafts: int) -> list:
     return ["--native", str(MODEL_FILE), "--max-context", str(context), "--chunk", str(chunk), "--mmq-group", "16", "--att-scores", "4",
-            "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(drafts), "--pool-workers", "3"]
+            "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(drafts), "--pool-workers", "2"]
 
 
 def strip_training_tags(template: Path) -> None:

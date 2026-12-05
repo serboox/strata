@@ -1416,6 +1416,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     size_t checked = 0;
     if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
     const auto& g = m.g;
+    if (m.q4 && g.has_indexer() && (g.n_head != 8 * g.n_head_kv || g.idx_key_dim > 128 || g.idx_q_heads * g.idx_key_dim > 1024)) {
+        err = "a sparse-attention geometry the kernels do not take (8 query heads per KV head, indexer key length <= 128, heads x key length <= 1024)";
+        return false;
+    }
     if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
@@ -3420,6 +3424,7 @@ struct Engine {
     /// (those of this call, then the history) once per n-gram size and head.  A missing predecessor, or one that is the end
     /// token, ends the window: it and everything before it read as the end token.
     void q4_ple_fill(const int32_t* toks, int T) {
+        if (!m->g.has_ple()) return;
         const auto& g = m->g;
         const int hd = (int) g.ple_head_dim, heads = (int) g.ple_heads(), gram = (int) g.ple_ngram, per = (int) g.ple_heads_per_ngram;
         const int prev_n = gram - 1;

@@ -82,7 +82,8 @@ DEFAULT_TARGET = TARGETS["q6_K"]
 
 GROUPS = {
     "attn": Group(r"^blk\.\d+\.attn_(q|k|v|output)\.weight$", "full-attention projections"),
-    "ssm": Group(r"^blk\.\d+\.(attn_qkv|attn_gate|ssm_out)\.weight$", "gated delta-net projections"),
+    "ssm": Group(r"^blk\.\d+\.(attn_qkv|attn_gate|attn_qkv_gate|ssm_out)\.weight$", "gated delta-net projections"),
+    "hc": Group(r"^(blk\.\d+\.(hc_attn|hc_ffn)_(down_inject|up)|output_hc_(down|up)|blk\.\d+\.nextn\.hc_head_(down|up))\.weight$", "gated residual projections (qwen4exp)"),
     "shexp": Group(r"^blk\.\d+\.ffn_(gate|up|down)_shexp\.weight$", "shared-expert feed-forward"),
     "head": Group(r"^output\.weight$", "output head"),
     "embd": Group(r"^token_embd\.weight$", "token embedding"),
