@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from strata_launch import RESIDENT_EXPERTS_RESERVE_MIB  # noqa: E402
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+from serve.cpucap import MAX_MHZ, MIN_MHZ  # noqa: E402
+from strata_launch import DEFAULT_CPU_MAX_MHZ, RESIDENT_EXPERTS_RESERVE_MIB  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "qwen4-35b-a3b"
@@ -19,6 +21,11 @@ MODEL_NAME = "qwen4-35b-a3b"
 ARCH = "qwen4exp"
 DEFAULT_MAX_TEMP_C = 70.0
 DEFAULT_CONTEXT = 8192
+# measured on 5 December 2026 (docs/qwen4-speed-backlog.html): under a 2.0-2.1 GHz cap the engine never pauses, 4 workers beat 2 and 6,
+# one draft beats two (the second is accepted in about half of the steps), and a chunk of 1024 reads prompts 3.3 times faster than 256
+DEFAULT_POOL_WORKERS = 4
+DEFAULT_DRAFTS = 1
+DEFAULT_CHUNK = 1024
 # what the model card advises; the engine drafts with the MTP block only for greedy requests
 GREEDY_SAMPLING = {"temperature": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1}
 
@@ -29,10 +36,10 @@ def default_model_file() -> Path:
     return DENSE_Q4K_FILE if DENSE_Q4K_FILE.exists() else MODEL_FILE
 
 
-def engine_args(model_file: Path, context: int, chunk: int, drafts: int, vram_reserve_mib: int) -> list:
-    return ["--native", str(model_file), "--max-context", str(context), "--chunk", str(chunk), "--mmq-group", "16", "--att-scores", "4",
-            "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(drafts), "--pool-workers", "2",
-            "--vram-reserve", str(vram_reserve_mib)]
+def engine_args(args) -> list:
+    return ["--native", str(args.model), "--max-context", str(args.context), "--chunk", str(args.chunk), "--mmq-group", "16", "--att-scores", "4",
+            "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(args.mtp), "--pool-workers", str(args.pool_workers),
+            "--vram-reserve", str(args.vram_reserve)]
 
 
 def strip_training_tags(template: Path) -> None:
@@ -52,7 +59,7 @@ def ensure_tokenizer_pack(model_file: Path) -> None:
 
 
 def build_config(args) -> dict:
-    config = {"exe": "build/strata-q36", "args": engine_args(args.model, args.context, args.chunk, args.mtp, args.vram_reserve), "cwd": str(ROOT),
+    config = {"exe": "build/strata-q36", "args": engine_args(args), "cwd": str(ROOT),
               "tokenizer": str(MODEL_DIR / "pack" / "tokenizer"), "model_name": MODEL_NAME, "arch": ARCH,
               "log": str(ROOT / "logs" / "strata-qwen4.log"), "host": "127.0.0.1", "port": args.port}
     if args.sampling == "greedy":
@@ -75,15 +82,24 @@ def main() -> int:
                         help="VRAM the expert placement leaves free (default: %(default)s); the engine's own 768 MiB leaves resident experts no room on a 4 GiB card")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=DEFAULT_CONTEXT)
-    parser.add_argument("--chunk", type=int, default=256, help="prompt chunk: the card has 4 GiB, a bigger chunk leaves no room for the buffers")
-    parser.add_argument("--mtp", type=int, default=2, help="MTP drafts per step (0: none)")
+    parser.add_argument("--chunk", type=int, default=DEFAULT_CHUNK,
+                        help="prompt chunk in rows (default: %(default)s): a bigger chunk reads prompts faster and leaves fewer experts resident in the 4 GiB of VRAM "
+                             "(7 per layer at 1024, 11 at 256), which makes generation about 3%% slower")
+    parser.add_argument("--mtp", type=int, default=DEFAULT_DRAFTS, help="MTP drafts per step (default: %(default)s; 0: none)")
+    parser.add_argument("--pool-workers", type=int, default=DEFAULT_POOL_WORKERS, help="CPU expert worker threads (default: %(default)s)")
     parser.add_argument("--sampling", choices=["card", "greedy"], default="card")
     parser.add_argument("--max-temp", type=float, default=DEFAULT_MAX_TEMP_C, help="pause the engine at this CPU or GPU temperature in C (0: no limit)")
-    parser.add_argument("--cpu-max-mhz", type=float, default=0, help="hold every CPU at or below this frequency while the server runs (0: no cap); a steady cap avoids the pauses of the temperature limit")
+    parser.add_argument("--cpu-max-mhz", type=float, default=DEFAULT_CPU_MAX_MHZ, metavar="MHZ",
+                        help="hold every CPU at or below this frequency while the server runs and put it back at exit (default: %(default)g; 0: no cap); "
+                             "a steady cap avoids the pauses of the temperature limit")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.vram_reserve < 0:
         parser.error(f"--vram-reserve must not be negative, not {args.vram_reserve}")
+    if args.pool_workers < 1:
+        parser.error(f"--pool-workers must be at least 1, not {args.pool_workers}")
+    if not (args.cpu_max_mhz == 0 or MIN_MHZ <= args.cpu_max_mhz <= MAX_MHZ):
+        parser.error(f"--cpu-max-mhz must be 0 (off) or from {MIN_MHZ:g} to {MAX_MHZ:g} MHz, not {args.cpu_max_mhz:g}")
     if args.model is None:
         args.model = default_model_file()
     else:
@@ -102,8 +118,8 @@ def main() -> int:
     config_path.write_text(json.dumps(build_config(args), indent=1) + "\n", encoding="utf-8")
     command = [str(ROOT / ".venv" / "bin" / "python"), str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(config_path),
                "--port", str(args.port)]
-    print(f"strata-launch-qwen4: {args.model.name}, context {args.context}, drafts {args.mtp}, port {args.port}, temperature limit {args.max_temp:g} C",
-          file=sys.stderr)
+    print(f"strata-launch-qwen4: {args.model.name}, context {args.context}, chunk {args.chunk}, drafts {args.mtp}, workers {args.pool_workers}, port {args.port}, "
+          f"temperature limit {args.max_temp:g} C" + (f", cpu cap {args.cpu_max_mhz:g} MHz" if args.cpu_max_mhz else ""), file=sys.stderr)
     if args.dry_run:
         print(" ".join(command))
         return 0
