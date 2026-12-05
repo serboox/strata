@@ -18,9 +18,12 @@ DEFAULT_CONTEXT = 8192
 GREEDY_SAMPLING = {"temperature": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1}
 
 
-def engine_args(context: int, chunk: int, drafts: int) -> list:
-    return ["--native", str(MODEL_FILE), "--max-context", str(context), "--chunk", str(chunk), "--mmq-group", "16", "--att-scores", "4",
+def engine_args(model_file: Path, context: int, chunk: int, drafts: int, vram_reserve_mib: int) -> list:
+    args = ["--native", str(model_file), "--max-context", str(context), "--chunk", str(chunk), "--mmq-group", "16", "--att-scores", "4",
             "--kv", "q8", "--experts", "mapped", "--stream-io", "buffered", "--mtp", str(drafts), "--pool-workers", "2"]
+    if vram_reserve_mib > 0:
+        args += ["--vram-reserve", str(vram_reserve_mib)]
+    return args
 
 
 def strip_training_tags(template: Path) -> None:
@@ -40,7 +43,7 @@ def ensure_tokenizer_pack() -> None:
 
 
 def build_config(args) -> dict:
-    config = {"exe": "build/strata-q36", "args": engine_args(args.context, args.chunk, args.mtp), "cwd": str(ROOT),
+    config = {"exe": "build/strata-q36", "args": engine_args(args.model_file, args.context, args.chunk, args.mtp, args.vram_reserve), "cwd": str(ROOT),
               "tokenizer": str(MODEL_DIR / "pack" / "tokenizer"), "model_name": MODEL_NAME, "arch": ARCH,
               "log": str(ROOT / "logs" / "strata-qwen4.log"), "host": "127.0.0.1", "port": args.port}
     if args.sampling == "greedy":
@@ -57,6 +60,8 @@ def build_config(args) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-file", type=Path, default=MODEL_FILE, help="first shard of the GGUF to serve (for example a dense-requantised copy made by tools/requant_dense.py)")
+    parser.add_argument("--vram-reserve", type=int, default=0, help="MiB of VRAM the expert placement leaves free (0: the engine default, 768); a smaller value gives resident experts more room")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=DEFAULT_CONTEXT)
     parser.add_argument("--chunk", type=int, default=256, help="prompt chunk: the card has 4 GiB, a bigger chunk leaves no room for the buffers")
@@ -66,7 +71,7 @@ def main() -> int:
     parser.add_argument("--cpu-max-mhz", type=float, default=0, help="hold every CPU at or below this frequency while the server runs (0: no cap); a steady cap avoids the pauses of the temperature limit")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    for path in (ROOT / "build" / "strata-q36", MODEL_FILE):
+    for path in (ROOT / "build" / "strata-q36", args.model_file):
         if not path.exists():
             print(f"strata-launch-qwen4: {path} does not exist", file=sys.stderr)
             return 1
