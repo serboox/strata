@@ -45,8 +45,13 @@ def build_config(args) -> dict:
               "log": str(ROOT / "logs" / "strata-qwen4.log"), "host": "127.0.0.1", "port": args.port}
     if args.sampling == "greedy":
         config["sampling"] = GREEDY_SAMPLING
+    thermal = {}
     if args.max_temp > 0:
-        config["thermal"] = {"max_temp_c": args.max_temp}
+        thermal["max_temp_c"] = args.max_temp
+    if args.cpu_max_mhz > 0:
+        thermal["cpu_max_mhz"] = args.cpu_max_mhz
+    if thermal:
+        config["thermal"] = thermal
     return config
 
 
@@ -58,6 +63,7 @@ def main() -> int:
     parser.add_argument("--mtp", type=int, default=2, help="MTP drafts per step (0: none)")
     parser.add_argument("--sampling", choices=["card", "greedy"], default="card")
     parser.add_argument("--max-temp", type=float, default=DEFAULT_MAX_TEMP_C, help="pause the engine at this CPU or GPU temperature in C (0: no limit)")
+    parser.add_argument("--cpu-max-mhz", type=float, default=0, help="hold every CPU at or below this frequency while the server runs (0: no cap); a steady cap avoids the pauses of the temperature limit")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     for path in (ROOT / "build" / "strata-q36", MODEL_FILE):
