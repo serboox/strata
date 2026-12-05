@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hardware comparison for local LLM inference</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #1d2430;
+    --muted: #5b6676;
+    --line: #dfe4ea;
+    --head: #f1f4f8;
+    --measured: #e8f5e9;
+    --best: #fff4d6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 16px 64px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.55 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  main { max-width: 1280px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 36px 0 10px; }
+  p.lead { color: var(--muted); margin: 0 0 20px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; min-width: 760px; }
+  th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  th { background: var(--head); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  .legend { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+  .legend span { display: inline-block; padding: 1px 8px; border-radius: 4px; margin-right: 8px; border: 1px solid var(--line); }
+  ul { padding-left: 20px; }
+  li { margin: 4px 0; }
+  table.speed { min-width: 1060px; table-layout: fixed; }
+  table.speed th, table.speed td { padding: 7px 10px; }
+  th.idx, td.idx { width: 36px; text-align: center; color: var(--muted); }
+  th.model, td.model { width: 270px; white-space: nowrap; }
+  th.grp { text-align: center; border-left: 1px solid var(--line); line-height: 1.3; }
+  th.sub { text-align: right; font-weight: 500; color: var(--muted); font-size: 13px; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; width: 70px; }
+  td.n.left { border-left: 1px solid var(--line); }
+  td.n.best { background: var(--best); font-weight: 600; }
+  td.n.measured { background: var(--measured); }
+  td.n.measured.best { background: var(--measured); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hardware comparison for local LLM inference</h1>
+  <p class="lead">Speed as prefill / decode, tokens per second, about 4K context, single user. Almost all values are calculated (see "Method").</p>
+
+  <h2>Speed by model</h2>
+  <div class="scroll"><table class="speed"><thead><tr><th rowspan="2" class="idx">#</th><th rowspan="2" class="model">Model (quant, size)</th><th colspan="2" class="grp">MacBook M5 Max<br>128 GB</th><th colspan="2" class="grp">Mac Studio M5 Ultra<br>256 GB</th><th colspan="2" class="grp">RTX Spark laptop<br>128 GB</th><th colspan="2" class="grp">Ryzen AI Max+ 495<br>ZBook G3a 192 GB</th></tr><tr><th class="sub">prefill</th><th class="sub">decode</th><th class="sub">prefill</th><th class="sub">decode</th><th class="sub">prefill</th><th class="sub">decode</th><th class="sub">prefill</th><th class="sub">decode</th></tr></thead><tbody><tr><td class="idx">1</td><td class="model">Llama 3.1 8B (Q4_K_M, 4.9 GB)</td><td class="n left">2750</td><td class="n">100</td><td class="n left best">5800</td><td class="n best">140</td><td class="n left">3400</td><td class="n">35</td><td class="n left">750</td><td class="n">33</td></tr><tr><td class="idx">2</td><td class="model">Gemma 3 27B (Q4_K_M, 16.5 GB)</td><td class="n left">815</td><td class="n">33</td><td class="n left best">1700</td><td class="n best">48</td><td class="n left">1000</td><td class="n">10</td><td class="n left">220</td><td class="n">12</td></tr><tr><td class="idx">3</td><td class="model">Qwen3.6-27B (Q4_K_M, 16 GB)</td><td class="n left">811</td><td class="n">34</td><td class="n left measured best">1701</td><td class="n measured best">48</td><td class="n left">1000</td><td class="n">11</td><td class="n left">220</td><td class="n">12</td></tr><tr><td class="idx">4</td><td class="model">Qwen3 32B (Q4_K_M, 19.8 GB)</td><td class="n left">690</td><td class="n">28</td><td class="n left best">1450</td><td class="n best">40</td><td class="n left">850</td><td class="n">9</td><td class="n left">190</td><td class="n">10</td></tr><tr><td class="idx">5</td><td class="model">gpt-oss-20b (MXFP4, 12 GB)</td><td class="n left">1880</td><td class="n">113</td><td class="n left best">3900</td><td class="n best">160</td><td class="n left">2200</td><td class="n">67</td><td class="n left">920</td><td class="n">65</td></tr><tr><td class="idx">6</td><td class="model">Qwen3-30B-A3B (Q4, 16.5 GiB)</td><td class="n left">1200</td><td class="n">125</td><td class="n left best">2500</td><td class="n best">175</td><td class="n left">2000</td><td class="n">63</td><td class="n left">1100</td><td class="n">41</td></tr><tr><td class="idx">7</td><td class="model">Qwen3.6-35B-A3B (Q4_K_M, 24 GB)</td><td class="n left">1300</td><td class="n">150</td><td class="n left best">2700</td><td class="n best">210</td><td class="n left">2000</td><td class="n">71</td><td class="n left">1100</td><td class="n">45</td></tr><tr><td class="idx">8</td><td class="model">Llama 3.3 70B (Q4_K_M, 42 GB)</td><td class="n left">310</td><td class="n">13</td><td class="n left best">660</td><td class="n best">19</td><td class="n left">390</td><td class="n">4.2</td><td class="n left">85</td><td class="n">5.0</td></tr><tr><td class="idx">9</td><td class="model">Qwen3-Next-80B-A3B (Q4, 46 GB)</td><td class="n left">900</td><td class="n">140</td><td class="n left best">1900</td><td class="n best">195</td><td class="n left">1500</td><td class="n">79</td><td class="n left">500</td><td class="n">46</td></tr><tr><td class="idx">10</td><td class="model">GLM-4.5-Air (Q4, 64 GB)</td><td class="n left">670</td><td class="n">45</td><td class="n left best">1400</td><td class="n best">72</td><td class="n left">680</td><td class="n">17</td><td class="n left">275</td><td class="n">22</td></tr><tr><td class="idx">11</td><td class="model">gpt-oss-120b (MXFP4, 63 GB)</td><td class="n left measured">1325</td><td class="n measured">88</td><td class="n left best">2800</td><td class="n best">140</td><td class="n left">1600</td><td class="n">47</td><td class="n left">650</td><td class="n">53</td></tr><tr><td class="idx">12</td><td class="model">Qwen3.5-122B-A10B (Q4, 76 GB)</td><td class="n left measured">881</td><td class="n measured">66</td><td class="n left best">1850</td><td class="n best">105</td><td class="n left">800</td><td class="n">21</td><td class="n left">330</td><td class="n">27</td></tr><tr><td class="idx">13</td><td class="model">MiniMax-M2.5 (Q3, 101 GB)</td><td class="n left">850</td><td class="n">65</td><td class="n left best">1800</td><td class="n best">104</td><td class="n left">800</td><td class="n">26</td><td class="n left">330</td><td class="n">33</td></tr><tr><td class="idx">14</td><td class="model">Qwen3-235B-A22B (Q3, 100 GB)</td><td class="n left">360</td><td class="n">38</td><td class="n left best">760</td><td class="n best">61</td><td class="n left">370</td><td class="n">12</td><td class="n left">90</td><td class="n">16</td></tr></tbody></table></div>
+  <p class="legend"><span style="background:var(--measured)">green: measured</span><span style="background:var(--best)">yellow: best in row (prefill and decode separately)</span></p>
+
+  <h2>Devices</h2>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr><th></th><th>MacBook Pro 16" M5 Max</th><th>Mac Studio M5 Ultra</th><th>RTX Spark (laptop)</th><th>HP ZBook Ultra G3a</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Memory, bandwidth</td><td>128 GB, 614 GB/s</td><td>256 GB, about 1.2 TB/s</td><td>128 GB, 300 GB/s</td><td>192 GB, about 256-273 GB/s</td></tr>
+        <tr><td>Price</td><td>$8,549 (128 GB, 4 TB)</td><td>256 GB price not found at Apple</td><td>Surface prototype $5,899</td><td>$7,449 (192 GB, 512 GB SSD)</td></tr>
+        <tr><td>Platform</td><td>macOS, MLX</td><td>macOS, MLX</td><td>Windows 11 on Arm</td><td>Windows 11</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Method</h2>
+  <ul>
+    <li><b>Decode:</b> memory bandwidth x efficiency / bytes of active weights per token. Efficiency is calibrated on measurements: dense 0.63-0.9, MoE 0.3-0.73.</li>
+    <li><b>MacBook:</b> MLX measurements on M5 Max 128 GB (gpt-oss-120b, Qwen3.5-122B, Qwen3.5-27B), the rest is calculated.</li>
+    <li><b>Mac Studio:</b> the only confirmed ratio to the MacBook: decode x1.4, prefill x2.1 (dense 27B: 48 tok/s, prefill 1701). For large models decode x1.6 (extrapolation).</li>
+    <li><b>RTX Spark:</b> DGX Spark class, adjusted for the laptop power limit (45-80 W); prefill scaled by active parameters.</li>
+    <li><b>Ryzen AI Max+ 495 (ZBook G3a):</b> bandwidth 273 GB/s (LPDDR5X-8533; HP states 8000 MT/s for 192 GB, i.e. 256 GB/s), based on desktop Strix Halo measurements. A forecast, not a measurement.</li>
+  </ul>
+
+  <h2>Conclusions</h2>
+  <ul>
+    <li>Fastest overall: Mac Studio, then the MacBook. On models of 60 GB and above their decode is 2-4x higher than the RTX Spark and Ryzen laptops.</li>
+    <li>RTX Spark and ZBook are comparable in decode; RTX Spark prefill is 2-4x higher. The ZBook is interesting for its 192 GB capacity.</li>
+    <li>Reliability is low: only a few MacBook and Studio rows are confirmed by measurements.</li>
+  </ul>
+</main>
+</body>
+</html>
