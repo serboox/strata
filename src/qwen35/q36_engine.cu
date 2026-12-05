@@ -3328,9 +3328,15 @@ struct Engine {
     void q4_mix(const Mat& di, const Mat& up, const float* norm, int T) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, HC = (int) g.hc;
-        k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        if (q4_normed_with != norm) k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        q4_normed_with = nullptr;
         q4_mix_after_norm(di, up, T);
     }
+    /// Set by forward() before each layer: the norm weights of whatever reads the residual next, so the previous block's last
+    /// step can norm the streams in the same kernel (null: the next reader is not the next layer's mixer input).
+    const float* q4_next_norm = nullptr;
+    /// The weights hc_xn was already normed with by the previous block's last kernel (null: not done).
+    const float* q4_normed_with = nullptr;
     /// q4_mix from the point where hc_xn (the normed streams) is ready.
     void q4_mix_after_norm(const Mat& di, const Mat& up, int T) {
         const auto& g = m->g;
@@ -3352,7 +3358,12 @@ struct Engine {
     void q4_moe_end(int T, const int32_t* prow, const float* shared, const float* sgate, int sgs) {
         const int N = (int) m->g.n_embd, HC = (int) m->g.hc, Kp = (int) m->top_k;
         k_q4_moe_sum<<<T, kThreads, 0, st>>>(y, eparts, prow, ewts, Kp, shared, sgate, sgs, N);
-        k_q4_combine<<<T, kThreads, 0, st>>>(xr, y, hc_inj, N, HC);
+        if (q4_next_norm) {
+            k_q4_combine_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, y, hc_inj, q4_next_norm, hc_xn, N, HC, m->eps);
+            q4_normed_with = q4_next_norm;
+        } else {
+            k_q4_combine<<<T, kThreads, 0, st>>>(xr, y, hc_inj, N, HC);
+        }
         xq_ready = false;
     }
     /// The final mixer: hmain = the normed hidden of every row, from the residual's streams.
@@ -3360,7 +3371,8 @@ struct Engine {
     void q4_head_to(int T, const Mat& down, const Mat& up, const float* norm, float* out) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr;
-        k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        if (q4_normed_with != norm) k_q4_norm<<<dim3(HC, T), kThreads, 0, st>>>(xr, norm, hc_xn, N, HC, m->eps);
+        q4_normed_with = nullptr;
         mm(down, hc_xn, hc_lo_raw, T);
         k_q4_lo<<<grid1((int64_t) LR * T), kThreads, 0, st>>>(hc_lo_raw, LR, hc_lo, nullptr, LR, 0, 1.0f / (float) HC, T);
         mm(up, hc_lo, hc_gate, T);
@@ -3824,7 +3836,13 @@ struct Engine {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         if (q4) {   // the residual starts as hc copies of the embedding; every block's input is mixed from its streams
             k_q4_init<<<T, kThreads, 0, st>>>(x, xr, N, (int) g.hc);
-            for (size_t l = 0; l < m->layers.size(); ++l) layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, nullptr, nullptr);
+            const size_t n_layers = m->layers.size();
+            for (size_t l = 0; l < n_layers; ++l) {
+                const bool next_is_ple = g.has_ple() && (int64_t) (l + 1) == g.ple_layer;
+                q4_next_norm = next_is_ple ? nullptr : l + 1 < n_layers ? m->layers[l + 1].hc_a_norm : m->hc_out_norm;
+                layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, nullptr, nullptr);
+            }
+            q4_next_norm = nullptr;
             q4_head(T);
             if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
             return;
