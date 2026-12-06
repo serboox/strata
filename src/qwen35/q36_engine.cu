@@ -15,7 +15,7 @@
 //   * decode one token at a time from a captured graph (positions on the device), or with --no-graph eagerly.
 //
 // Modes: --serve (serve/server.py's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS [--n N]
-// [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
+// [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --cases FILE (several such runs in one process), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/experts_used.hpp"
 #include "strata/core/family_layout.hpp"
@@ -4645,6 +4645,11 @@ struct Engine {
         }
         const auto t0 = Clock::now();
         hy_wait_ms += std::chrono::duration<double, std::milli>(t0 - tw).count();
+        if (route_trace) {   // STRATA_ROUTE_TRACE=file: per call one byte of layer, two of rows (uint16), then rows x top-k expert ids (uint16)
+            const uint8_t head[3] = {(uint8_t) li, (uint8_t) (T & 0xff), (uint8_t) ((T >> 8) & 0xff)};
+            std::fwrite(head, 1, 3, route_trace);
+            for (int e = 0; e < n_ent; ++e) { const uint16_t id = (uint16_t) h_ids[e]; std::fwrite(&id, 2, 1, route_trace); }
+        }
         const bool pf_mine = !win_no_prefetch && pf_is_ready(li);   // this layer's guessed experts are in the ring: their entries are not the CPU's
         const bool gpu_act = dev_quant(li);
         // the merge flags of the glue path travel with the rows: one upload
@@ -6787,7 +6792,7 @@ int serve(Engine& E) {
 }  // namespace
 
 int strata::qwen35::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, emb_file;
+    std::string model, tokens, force, dump_full, emb_file, cases_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
@@ -6813,6 +6818,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--tokens") tokens = next();
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
+        else if (a == "--cases") cases_file = next();   // a file of "prompt ids|forced ids" lines, each run from a fresh state; the logits of every case go to --dump-full-logits one after the other
         else if (a == "--emb") emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
         else if (a == "--dump-full-logits") dump_full = next();
         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
@@ -6877,8 +6883,8 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
-                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
-                         "--bench-tg N)\n");
+                         "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --cases FILE --dump-full-logits F | "
+                         "--bench-pp N --bench-tg N)\n");
             return 2;
         }
     }
@@ -7081,6 +7087,42 @@ int strata::qwen35::run(int argc, char** argv) {
                         bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
             std::fflush(stdout);
         }
+        return 0;
+    }
+    if (!cases_file.empty()) {
+        std::ifstream in(cases_file);
+        if (!in || dump_full.empty() || dump_full == cases_file) { std::fprintf(stderr, "strata-q36: --cases needs a readable file and a different --dump-full-logits file\n"); return 2; }
+        FILE* out = std::fopen(dump_full.c_str(), "wb");
+        if (out == nullptr) { std::fprintf(stderr, "strata-q36: cannot write %s\n", dump_full.c_str()); return 2; }
+        bool write_ok = true;
+        std::vector<float> lg;
+        std::string line;
+        int done = 0;
+        while (std::getline(in, line)) {
+            const size_t bar = line.find('|');
+            const std::vector<int32_t> case_prompt = parse_ids(line.substr(0, bar).c_str());
+            const std::vector<int32_t> case_forced = bar == std::string::npos ? std::vector<int32_t>() : parse_ids(line.substr(bar + 1).c_str());
+            if (case_prompt.empty()) continue;
+            if ((int64_t) (case_prompt.size() + case_forced.size() + 1) > E.ctx) {
+                std::fprintf(stderr, "strata-q36: case %d does not fit the context (%d)\n", done + 1, E.ctx);
+                std::fclose(out);
+                return 2;
+            }
+            E.reset();
+            E.process(case_prompt.data(), (int64_t) case_prompt.size(), [](int64_t) {});
+            const size_t steps = case_forced.size() + 1;
+            for (size_t i = 0; i < steps; ++i) {
+                E.greedy();
+                E.host_logits(lg);
+                write_ok = std::fwrite(lg.data(), 4, lg.size(), out) == lg.size() && write_ok;
+                if (i + 1 == steps) break;
+                const int32_t next_token = case_forced[i];
+                E.process(&next_token, 1, [](int64_t) {});
+            }
+            std::fprintf(stderr, "strata-q36: case %d: %zu prompt tokens, %zu positions\n", ++done, case_prompt.size(), steps);
+        }
+        write_ok = std::fclose(out) == 0 && write_ok;
+        if (!write_ok) { std::fprintf(stderr, "strata-q36: writing %s failed\n", dump_full.c_str()); return 1; }
         return 0;
     }
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
