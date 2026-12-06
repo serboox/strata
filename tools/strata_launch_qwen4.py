@@ -13,7 +13,7 @@ sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from serve.cpucap import MAX_MHZ, MIN_MHZ  # noqa: E402
 from serve.gpucap import MAX_MHZ as GPU_MAX_MHZ  # noqa: E402
 from serve.gpucap import MIN_MHZ as GPU_MIN_MHZ  # noqa: E402
-from strata_launch import DEFAULT_CPU_MAX_MHZ, RESIDENT_EXPERTS_RESERVE_MIB, iq_kernel_env  # noqa: E402
+from strata_launch import DEFAULT_CPU_MAX_MHZ, EXPERTS_USED_ENV, MODEL_EXPERTS_USED, RESIDENT_EXPERTS_RESERVE_MIB, iq_kernel_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "qwen4-35b-a3b"
@@ -83,8 +83,11 @@ def build_config(args) -> dict:
     if thermal:
         config["thermal"] = thermal
     kernel_env = iq_kernel_env("auto", args.model)   # the AVX-512 i-quant kernels, for files whose experts are IQ3_S or IQ4_XS
-    if kernel_env:
-        config["env"] = dict(kernel_env)
+    env = dict(kernel_env or {})
+    if args.experts_used is not None:
+        env[EXPERTS_USED_ENV] = str(args.experts_used)
+    if env:
+        config["env"] = env
     return config
 
 
@@ -109,6 +112,9 @@ def main() -> int:
     parser.add_argument("--gpu-max-mhz", type=float, default=DEFAULT_GPU_MAX_MHZ, metavar="MHZ",
                         help="limit the card's graphics clock while the server runs and put it back at exit (default: %(default)g; 0: no limit); "
                              "needs the passwordless helper hw-tune-root, otherwise the limit is skipped")
+    parser.add_argument("--experts-used", type=int, default=None, metavar="N",
+                        help="route each token through its N best experts of 8 (default: all 8); measured 7: about 4 percent faster, KLD 0.072 against 0.062; "
+                             "6: about 8 percent faster, KLD 0.111")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.vram_reserve < 0:
@@ -119,6 +125,8 @@ def main() -> int:
         parser.error(f"--cpu-max-mhz must be 0 (off) or from {MIN_MHZ:g} to {MAX_MHZ:g} MHz, not {args.cpu_max_mhz:g}")
     if not (args.gpu_max_mhz == 0 or (math.isfinite(args.gpu_max_mhz) and GPU_MIN_MHZ < args.gpu_max_mhz <= GPU_MAX_MHZ)):
         parser.error(f"--gpu-max-mhz must be 0 (off) or above {GPU_MIN_MHZ:g} up to {GPU_MAX_MHZ:g} MHz, not {args.gpu_max_mhz:g}")
+    if args.experts_used is not None and not 1 <= args.experts_used <= MODEL_EXPERTS_USED:
+        parser.error(f"--experts-used must be from 1 to {MODEL_EXPERTS_USED}, not {args.experts_used}")
     if args.model is None:
         args.model = default_model_file()
     else:
