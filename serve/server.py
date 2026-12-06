@@ -3973,6 +3973,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.thermal = None                           # serve.thermal.Governor, the config's "thermal": {"max_temp_c": N}
+        self.gpu_cap = None                           # serve.gpucap.GpuCap, the config's "thermal": {"gpu_max_mhz": N}
         self.cpu_cap = None                           # serve.cpucap.CpuCap, the config's "thermal": {"cpu_max_mhz": N}
         self.cpu_controller = None                    # serve.capctl.CapController, the config's "thermal": {"cpu_adaptive": {...}}
         self.fifo = threading.Lock()
@@ -8732,6 +8733,13 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         raise SystemExit(f"[strata] config {e}")
     if svc.cpu_cap is not None:
         svc.cpu_cap.start()
+    from serve import gpucap
+    try:
+        svc.gpu_cap = gpucap.create(cfg.get("thermal"))
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if svc.gpu_cap is not None:
+        svc.gpu_cap.start()
     from serve import capctl
     try:
         svc.cpu_controller = capctl.create(cfg.get("thermal"), svc.cpu_cap, svc.thermal_readings)
@@ -8943,6 +8951,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             svc.cpu_controller.stop()
         if svc.cpu_cap is not None:
             svc.cpu_cap.stop()                          # first: systemd kills a server that is still closing the engine after 45 s
+        if svc.gpu_cap is not None:
+            svc.gpu_cap.stop()
         cancelled = 0
         if a.shutdown_timeout is not None:
             pending = svc.begin_drain()

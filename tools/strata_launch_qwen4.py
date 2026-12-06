@@ -1,6 +1,7 @@
 """Start the Strata server with Qwen4-35B-A3B (GGUF architecture qwen4exp): the engine's arguments, the tokenizer pack and a temperature limit."""
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -10,6 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from serve.cpucap import MAX_MHZ, MIN_MHZ  # noqa: E402
+from serve.gpucap import MAX_MHZ as GPU_MAX_MHZ  # noqa: E402
+from serve.gpucap import MIN_MHZ as GPU_MIN_MHZ  # noqa: E402
 from strata_launch import DEFAULT_CPU_MAX_MHZ, RESIDENT_EXPERTS_RESERVE_MIB, iq_kernel_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +30,7 @@ DEFAULT_CONTEXT = 8192
 DEFAULT_POOL_WORKERS = 4
 DEFAULT_DRAFTS = 1
 DEFAULT_CHUNK = 1024
+DEFAULT_GPU_MAX_MHZ = 1000.0   # measured: sustained generation 17-22 tok/s with the card free, 28 with this limit
 # what the model card advises; the engine drafts with the MTP block only for greedy requests
 GREEDY_SAMPLING = {"temperature": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1}
 
@@ -74,6 +78,8 @@ def build_config(args) -> dict:
         thermal["max_temp_c"] = args.max_temp
     if args.cpu_max_mhz > 0:
         thermal["cpu_max_mhz"] = args.cpu_max_mhz
+    if args.gpu_max_mhz > 0:
+        thermal["gpu_max_mhz"] = args.gpu_max_mhz
     if thermal:
         config["thermal"] = thermal
     kernel_env = iq_kernel_env("auto", args.model)   # the AVX-512 i-quant kernels, for files whose experts are IQ3_S or IQ4_XS
@@ -100,6 +106,9 @@ def main() -> int:
     parser.add_argument("--cpu-max-mhz", type=float, default=DEFAULT_CPU_MAX_MHZ, metavar="MHZ",
                         help="hold every CPU at or below this frequency while the server runs and put it back at exit (default: %(default)g; 0: no cap); "
                              "a steady cap avoids the pauses of the temperature limit")
+    parser.add_argument("--gpu-max-mhz", type=float, default=DEFAULT_GPU_MAX_MHZ, metavar="MHZ",
+                        help="limit the card's graphics clock while the server runs and put it back at exit (default: %(default)g; 0: no limit); "
+                             "needs the passwordless helper hw-tune-root, otherwise the limit is skipped")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.vram_reserve < 0:
@@ -108,6 +117,8 @@ def main() -> int:
         parser.error(f"--pool-workers must be at least 1, not {args.pool_workers}")
     if not (args.cpu_max_mhz == 0 or MIN_MHZ <= args.cpu_max_mhz <= MAX_MHZ):
         parser.error(f"--cpu-max-mhz must be 0 (off) or from {MIN_MHZ:g} to {MAX_MHZ:g} MHz, not {args.cpu_max_mhz:g}")
+    if not (args.gpu_max_mhz == 0 or (math.isfinite(args.gpu_max_mhz) and GPU_MIN_MHZ < args.gpu_max_mhz <= GPU_MAX_MHZ)):
+        parser.error(f"--gpu-max-mhz must be 0 (off) or above {GPU_MIN_MHZ:g} up to {GPU_MAX_MHZ:g} MHz, not {args.gpu_max_mhz:g}")
     if args.model is None:
         args.model = default_model_file()
     else:
@@ -127,7 +138,7 @@ def main() -> int:
     command = [str(ROOT / ".venv" / "bin" / "python"), str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(config_path),
                "--port", str(args.port)]
     print(f"strata-launch-qwen4: {args.model.name}, context {args.context}, chunk {args.chunk}, drafts {args.mtp}, workers {args.pool_workers}, port {args.port}, "
-          f"temperature limit {args.max_temp:g} C" + (f", cpu cap {args.cpu_max_mhz:g} MHz" if args.cpu_max_mhz else ""), file=sys.stderr)
+          f"temperature limit {args.max_temp:g} C" + (f", cpu cap {args.cpu_max_mhz:g} MHz" if args.cpu_max_mhz else "") + (f", gpu clock {args.gpu_max_mhz:g} MHz" if args.gpu_max_mhz else ""), file=sys.stderr)
     if args.dry_run:
         print(" ".join(command))
         return 0
