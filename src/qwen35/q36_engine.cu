@@ -2291,6 +2291,8 @@ struct Engine {
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
     // window never steps over one), so plain and speculative decoding see the same slot tables at every position
     static constexpr int kRebalanceEvery = 32;
+    static constexpr int kPeriodicSwaps = 8;
+    static constexpr int kQ4RebalanceSwaps = 512;   // measured: coverage of the card slots 11.7% at 8 swaps per period, 26% at 512 and above
     bool rows_deferred = false;          // set while a decode step or a verify window runs
     std::vector<std::vector<int32_t>> row_ids;   // [main layer][row * top_k + k] of the last such call
     void count_rows(int n) {
@@ -2314,7 +2316,7 @@ struct Engine {
         count_rows(n);
         if (pos % kRebalanceEvery == 0) {
             CK(cudaStreamSynchronize(st));
-            rebalance(8);
+            rebalance(kPeriodicSwaps);
         }
     }
 
@@ -4709,12 +4711,19 @@ struct Engine {
 
     /// The slots to the experts the routing used most (the counts halved each time): at most max_swaps replacements
     /// over all layers, between forwards (the copies are on the engine's stream).
+    size_t rebal_start = 0;
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming || (strict && !strict_gpu)) return;
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
-        for (size_t li = 0; li < hy.size() && left > 0; ++li) {
+        static const char* swaps_env = std::getenv("STRATA_Q36_REBAL_SWAPS");
+        const int swaps_cap = swaps_env ? std::atoi(swaps_env) : (m->q4 ? kQ4RebalanceSwaps : 0);   // the periodic rebalance only; the after-prompt budget keeps its own value
+        if (swaps_cap > 0 && max_swaps == kPeriodicSwaps) left = swaps_cap;
+        const size_t first_layer = rebal_start;
+        for (size_t step = 0; step < hy.size() && left > 0; ++step) {
+            const size_t li = (first_layer + step) % hy.size();
+            rebal_start = (li + 1) % hy.size();   // the next call starts after the last layer served: late layers are not starved
             Hy& H = hy[li];
             const Layer& L = layer_at((int) li);
             const int S = L.n_slots;
@@ -5097,7 +5106,7 @@ struct Engine {
         rows_G_last = G;
         if (m->hybrid) {
             count_rows(T);
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if (++win_count % kRebalanceEvery == 0) rebalance(kPeriodicSwaps);
         }
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
@@ -5369,6 +5378,7 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         warming = false;
         for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
+        rebal_start = 0;
         hy_cpu = hy_gpu = hy_igpu = hy_swaps = 0;
         pf_hits = pf_entries = pf_late_total = 0;
         pf_seen = pf_late = pf_calm = 0;
